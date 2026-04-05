@@ -39,6 +39,8 @@ class Exp(BaseExp):
         # self.random_size = (14, 26)
         # dir of dataset images, if data_dir is None, this project will use `datasets` dir
         self.data_dir = None
+        # supported values: "standard_coco", "simple_coco"
+        self.dataset_layout = "standard_coco"
         # name of annotation file for training
         self.train_ann = "instances_train2017.json"
         # name of annotation file for evaluation
@@ -142,6 +144,8 @@ class Exp(BaseExp):
         return COCODataset(
             data_dir=self.data_dir,
             json_file=self.train_ann,
+            name=self._get_dataset_split_name("train"),
+            dataset_layout=self.dataset_layout,
             img_size=self.input_size,
             preproc=TrainTransform(
                 max_labels=50,
@@ -296,6 +300,16 @@ class Exp(BaseExp):
         )
         return scheduler
 
+    def _get_dataset_split_name(self, split: str) -> str:
+        if self.dataset_layout == "simple_coco":
+            return "images"
+        split_names = {
+            "train": "train2017",
+            "val": "val2017",
+            "test": "test2017",
+        }
+        return split_names[split]
+
     def get_eval_dataset(self, **kwargs):
         from yolox.data import COCODataset, ValTransform
         testdev = kwargs.get("testdev", False)
@@ -304,7 +318,8 @@ class Exp(BaseExp):
         return COCODataset(
             data_dir=self.data_dir,
             json_file=self.val_ann if not testdev else self.test_ann,
-            name="val2017" if not testdev else "test2017",
+            name=self._get_dataset_split_name("val" if not testdev else "test"),
+            dataset_layout=self.dataset_layout,
             img_size=self.test_size,
             preproc=ValTransform(legacy=legacy),
         )

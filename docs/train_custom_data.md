@@ -38,6 +38,15 @@ ln -s /path/to/your/VOCdevkit ./datasets/VOCdevkit
 
 ✧✧✧ You can download the mini-coco128 dataset by the [link](https://drive.google.com/file/d/16N3u36ycNd70m23IM7vMuRQXejAJY9Fs/view?usp=sharing), and then unzip it to the `datasets` directory. The dataset has been converted from YOLO format to COCO format, and can be used directly as a dataset for testing whether the train environment can be runned successfully.
 
+For COCO-style custom data, this repo now supports two layouts:
+
+1. Standard COCO:
+   `train2017/`, `val2017/`, `annotations/instances_*.json`
+2. Simplified COCO:
+   one shared `images/` directory plus root-level `train.json`, `val.json`, `test.json`
+
+The simplified layout is the recommended starting point for new custom datasets.
+
 ## 2. Create your Exp file to control everything
 We put everything involved in a model to one single Exp file, including model setting, training setting, and testing setting.
 
@@ -59,6 +68,15 @@ class Exp(MyExp):
 ```
 
 Besides, you should also overwrite the `dataset` and `evaluator`, prepared before training the model on your own data.
+
+For COCO datasets, set the exp fields to match your layout. For the simplified layout:
+
+```python
+self.data_dir = "datasets/my_dataset"
+self.dataset_layout = "simple_coco"
+self.train_ann = "train.json"
+self.val_ann = "val.json"
+```
 
 Please see [get_data_loader](https://github.com/Megvii-BaseDetection/YOLOX/blob/main/exps/example/yolox_voc/yolox_voc_s.py#L20), [get_eval_loader](https://github.com/Megvii-BaseDetection/YOLOX/blob/main/exps/example/yolox_voc/yolox_voc_s.py#L82), and [get_evaluator](https://github.com/Megvii-BaseDetection/YOLOX/blob/main/exps/example/yolox_voc/yolox_voc_s.py#L113) for more details.
 

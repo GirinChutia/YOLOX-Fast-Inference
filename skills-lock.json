@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "skills": {
+    "pytorch-lightning": {
+      "source": "smithery.ai",
+      "sourceType": "well-known",
+      "computedHash": "ca5ca05097e4ad9cc07db0a5f314303d751c447a78b80163058c75d586a7c9e9"
+    }
+  }
+}

@@ -12,6 +12,9 @@ from ..dataloading import get_yolox_datadir
 from .datasets_wrapper import CacheDataset, cache_read_img
 
 
+SUPPORTED_COCO_LAYOUTS = ("standard_coco", "simple_coco")
+
+
 def remove_useless_info(coco):
     """
     Remove useless info in coco dataset. COCO object is modified inplace.
@@ -41,6 +44,7 @@ class COCODataset(CacheDataset):
         data_dir=None,
         json_file="instances_train2017.json",
         name="train2017",
+        dataset_layout="standard_coco",
         img_size=(416, 416),
         preproc=None,
         cache=False,
@@ -59,29 +63,57 @@ class COCODataset(CacheDataset):
             data_dir = os.path.join(get_yolox_datadir(), "COCO")
         self.data_dir = data_dir
         self.json_file = json_file
+        self.dataset_layout = dataset_layout
+        if self.dataset_layout not in SUPPORTED_COCO_LAYOUTS:
+            raise ValueError(
+                f"Unsupported dataset_layout '{self.dataset_layout}'. "
+                f"Expected one of {SUPPORTED_COCO_LAYOUTS}."
+            )
 
-        self.coco = COCO(os.path.join(self.data_dir, "annotations", self.json_file))
+        self.annotation_path = self._resolve_annotation_path()
+        self.images_dir = self._resolve_images_dir(name)
+        self.name = name
+
+        self.coco = COCO(self.annotation_path)
         remove_useless_info(self.coco)
         self.ids = self.coco.getImgIds()
         self.num_imgs = len(self.ids)
         self.class_ids = sorted(self.coco.getCatIds())
         self.cats = self.coco.loadCats(self.coco.getCatIds())
         self._classes = tuple([c["name"] for c in self.cats])
-        self.name = name
         self.img_size = img_size
         self.preproc = preproc
         self.annotations = self._load_coco_annotations()
 
-        path_filename = [os.path.join(name, anno[3]) for anno in self.annotations]
+        path_filename = [self._image_cache_path(anno[3]) for anno in self.annotations]
         super().__init__(
             input_dimension=img_size,
             num_imgs=self.num_imgs,
             data_dir=data_dir,
-            cache_dir_name=f"cache_{name}",
+            cache_dir_name=f"cache_{self._cache_dir_label()}",
             path_filename=path_filename,
             cache=cache,
             cache_type=cache_type
         )
+
+    def _resolve_annotation_path(self):
+        if self.dataset_layout == "simple_coco":
+            return os.path.join(self.data_dir, self.json_file)
+        return os.path.join(self.data_dir, "annotations", self.json_file)
+
+    def _resolve_images_dir(self, name):
+        if self.dataset_layout == "simple_coco":
+            return os.path.join(self.data_dir, "images")
+        return os.path.join(self.data_dir, name)
+
+    def _image_cache_path(self, file_name):
+        return os.path.relpath(os.path.join(self.images_dir, file_name), self.data_dir)
+
+    def _cache_dir_label(self):
+        if self.dataset_layout == "standard_coco":
+            return self.name
+        json_stem, _ = os.path.splitext(os.path.basename(self.json_file))
+        return json_stem
 
     def __len__(self):
         return self.num_imgs
@@ -142,8 +174,7 @@ class COCODataset(CacheDataset):
 
     def load_image(self, index):
         file_name = self.annotations[index][3]
-
-        img_file = os.path.join(self.data_dir, self.name, file_name)
+        img_file = os.path.join(self.images_dir, file_name)
 
         img = cv2.imread(img_file)
         assert img is not None, f"file named {img_file} not found"

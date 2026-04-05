@@ -15,7 +15,7 @@ import torch.multiprocessing as mp
 
 import yolox.utils.dist as comm
 
-__all__ = ["launch"]
+__all__ = ["launch", "launch_lightning_trainer"]
 
 
 DEFAULT_TIMEOUT = timedelta(minutes=30)
@@ -145,3 +145,107 @@ def _distributed_worker(
     torch.cuda.set_device(local_rank)
 
     main_func(*args)
+
+
+def launch_lightning_trainer(exp, args, num_machines=1, machine_rank=0, backend="nccl"):
+    """
+    Launch PyTorch Lightning distributed training for YOLOX.
+    
+    Args:
+        exp: YOLOX experiment configuration
+        args: Training arguments
+        num_machines: Number of machines for distributed training
+        machine_rank: Rank of current machine
+        backend: Distributed backend (nccl or gloo)
+    """
+    from yolox.core.lightning_runner import run_lightning_training
+
+    num_gpus = max(1, torch.cuda.device_count())
+    world_size = num_machines * num_gpus
+
+    if world_size > 1:
+        # Multi-GPU/multi-machine training
+        port = _find_free_port()
+        dist_url = f"tcp://127.0.0.1:{port}"
+
+        start_method = "spawn"
+        cache = getattr(args, "cache", False)
+
+        if cache:
+            assert sys.platform != "win32", (
+                "Windows doesn't support fork method. "
+                "Do not use --cache on Windows."
+            )
+            start_method = "fork"
+
+        mp.start_processes(
+            _lightning_distributed_worker,
+            nprocs=num_gpus,
+            args=(
+                run_lightning_training,
+                world_size,
+                num_gpus,
+                machine_rank,
+                backend,
+                dist_url,
+                exp,
+                args,
+            ),
+            daemon=False,
+            start_method=start_method,
+        )
+    else:
+        # Single GPU
+        run_lightning_training(exp, args)
+
+
+def _lightning_distributed_worker(
+    local_rank,
+    main_func,
+    world_size,
+    num_gpus_per_machine,
+    machine_rank,
+    backend,
+    dist_url,
+    exp,
+    args,
+    timeout=DEFAULT_TIMEOUT,
+):
+    """Worker function for distributed Lightning training."""
+    assert torch.cuda.is_available(), "CUDA is not available."
+
+    global_rank = machine_rank * num_gpus_per_machine + local_rank
+
+    try:
+        dist.init_process_group(
+            backend=backend,
+            init_method=dist_url,
+            world_size=world_size,
+            rank=global_rank,
+            timeout=timeout,
+        )
+    except Exception:
+        logger.error("Process group URL: {}".format(dist_url))
+        raise
+
+    # Setup local process group
+    assert comm._LOCAL_PROCESS_GROUP is None
+    num_machines = world_size // num_gpus_per_machine
+    for i in range(num_machines):
+        ranks_on_i = list(
+            range(i * num_gpus_per_machine, (i + 1) * num_gpus_per_machine)
+        )
+        pg = dist.new_group(ranks_on_i)
+        if i == machine_rank:
+            comm._LOCAL_PROCESS_GROUP = pg
+
+    comm.synchronize()
+
+    assert num_gpus_per_machine <= torch.cuda.device_count()
+    torch.cuda.set_device(local_rank)
+
+    # Update args to reflect distributed setting
+    args.devices = [local_rank]
+
+    main_func(exp, args)
+
