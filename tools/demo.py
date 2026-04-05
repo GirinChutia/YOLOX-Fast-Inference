@@ -8,8 +8,8 @@ import time
 from loguru import logger
 
 import cv2
-
 import torch
+import torch.backends.cudnn as cudnn
 
 from yolox.data.data_augment import ValTransform
 from yolox.data.datasets import COCO_CLASSES
@@ -37,7 +37,6 @@ def make_parser():
         help="whether to save the inference result of image/video",
     )
 
-    # exp file
     parser.add_argument(
         "-f",
         "--exp_file",
@@ -83,6 +82,46 @@ def make_parser():
         action="store_true",
         help="Using TensorRT model for testing.",
     )
+    parser.add_argument(
+        "--compile",
+        dest="compile_model",
+        default=False,
+        action="store_true",
+        help="Use torch.compile for fixed-shape GPU inference.",
+    )
+    parser.add_argument(
+        "--compile-mode",
+        default="reduce-overhead",
+        type=str,
+        help="torch.compile mode to use during inference.",
+    )
+    parser.add_argument(
+        "--channels-last",
+        dest="channels_last",
+        default=False,
+        action="store_true",
+        help="Use channels_last memory format on CUDA inference.",
+    )
+    parser.add_argument(
+        "--cuda-graph",
+        dest="cuda_graph",
+        default=False,
+        action="store_true",
+        help="Capture model forward with CUDA Graph for fixed-shape inference.",
+    )
+    parser.add_argument(
+        "--warmup",
+        default=5,
+        type=int,
+        help="Warmup iterations before measuring inference time.",
+    )
+    parser.add_argument(
+        "--end2end",
+        dest="end2end",
+        default=False,
+        action="store_true",
+        help="Skip Python-side postprocess when the backend already returns final detections.",
+    )
     return parser
 
 
@@ -97,6 +136,41 @@ def get_image_list(path):
     return image_names
 
 
+class GraphRunner:
+    def __init__(self, model, input_shape, dtype, decoder=None, channels_last=False):
+        self.model = model
+        self.decoder = decoder
+        self.graph = torch.cuda.CUDAGraph()
+        self.static_input = torch.empty(*input_shape, device="cuda", dtype=dtype)
+        if channels_last:
+            self.static_input = self.static_input.contiguous(
+                memory_format=torch.channels_last
+            )
+        self.static_output = None
+
+        with torch.no_grad():
+            stream = torch.cuda.Stream()
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(stream):
+                for _ in range(3):
+                    self._forward()
+            torch.cuda.current_stream().wait_stream(stream)
+            torch.cuda.synchronize()
+            with torch.cuda.graph(self.graph):
+                self.static_output = self._forward()
+
+    def _forward(self):
+        outputs = self.model(self.static_input)
+        if self.decoder is not None:
+            outputs = self.decoder(outputs, dtype=outputs.type())
+        return outputs
+
+    def __call__(self, img):
+        self.static_input.copy_(img)
+        self.graph.replay()
+        return self.static_output.clone()
+
+
 class Predictor(object):
     def __init__(
         self,
@@ -108,6 +182,12 @@ class Predictor(object):
         device="cpu",
         fp16=False,
         legacy=False,
+        warmup=0,
+        compile_model=False,
+        compile_mode="reduce-overhead",
+        channels_last=False,
+        cuda_graph=False,
+        end2end=False,
     ):
         self.model = model
         self.cls_names = cls_names
@@ -119,15 +199,94 @@ class Predictor(object):
         self.device = device
         self.fp16 = fp16
         self.preproc = ValTransform(legacy=legacy)
+        self.warmup = max(warmup, 0)
+        self.channels_last = channels_last
+        self.end2end = end2end
+        self.graph_runner = None
+        self.model_runner = None
+
         if trt_file is not None:
             from torch2trt import TRTModule
 
             model_trt = TRTModule()
             model_trt.load_state_dict(torch.load(trt_file))
 
-            x = torch.ones(1, 3, exp.test_size[0], exp.test_size[1]).cuda()
+            x = self._make_dummy_input()
             self.model(x)
             self.model = model_trt
+
+        if self.device == "gpu" and compile_model:
+            if not hasattr(torch, "compile"):
+                raise RuntimeError("torch.compile is not available in this PyTorch build.")
+            logger.info("Compiling model with torch.compile(mode='{}')", compile_mode)
+            self.model = torch.compile(self.model, mode=compile_mode)
+
+        self.model_runner = self._make_model_runner(cuda_graph)
+        if self.warmup > 0:
+            self._warmup()
+
+    def _dtype(self):
+        return torch.float16 if self.fp16 else torch.float32
+
+    def _make_dummy_input(self):
+        img = torch.zeros(
+            1, 3, self.test_size[0], self.test_size[1], device="cuda", dtype=self._dtype()
+        )
+        if self.channels_last:
+            img = img.contiguous(memory_format=torch.channels_last)
+        return img
+
+    def _prepare_tensor(self, img):
+        img = torch.from_numpy(img).unsqueeze(0).float()
+        if self.device == "gpu":
+            img = img.cuda(non_blocking=True)
+            if self.fp16:
+                img = img.half()
+            if self.channels_last:
+                img = img.contiguous(memory_format=torch.channels_last)
+        return img
+
+    def _make_model_runner(self, cuda_graph):
+        if self.device != "gpu":
+            return self._forward_model
+        if cuda_graph:
+            logger.info("Capturing CUDA Graph for steady-state inference.")
+            self.graph_runner = GraphRunner(
+                self.model,
+                (1, 3, self.test_size[0], self.test_size[1]),
+                self._dtype(),
+                decoder=self.decoder,
+                channels_last=self.channels_last,
+            )
+            return self.graph_runner
+        return self._forward_model
+
+    def _forward_model(self, img):
+        outputs = self.model(img)
+        if self.decoder is not None:
+            outputs = self.decoder(outputs, dtype=outputs.type())
+        return outputs
+
+    def _warmup(self):
+        if self.device != "gpu":
+            return
+        warmup_input = self._make_dummy_input()
+        logger.info("Warming up model for {} iterations.", self.warmup)
+        with torch.no_grad():
+            for _ in range(self.warmup):
+                _ = self.model_runner(warmup_input)
+            torch.cuda.synchronize()
+
+    def _postprocess_outputs(self, outputs):
+        if self.end2end:
+            return outputs
+        return postprocess(
+            outputs,
+            self.num_classes,
+            self.confthre,
+            self.nmsthre,
+            class_agnostic=True,
+        )
 
     def inference(self, img):
         img_info = {"id": 0}
@@ -146,23 +305,25 @@ class Predictor(object):
         img_info["ratio"] = ratio
 
         img, _ = self.preproc(img, None, self.test_size)
-        img = torch.from_numpy(img).unsqueeze(0)
-        img = img.float()
-        if self.device == "gpu":
-            img = img.cuda()
-            if self.fp16:
-                img = img.half()  # to FP16
+        img = self._prepare_tensor(img)
 
         with torch.no_grad():
             t0 = time.time()
-            outputs = self.model(img)
-            if self.decoder is not None:
-                outputs = self.decoder(outputs, dtype=outputs.type())
-            outputs = postprocess(
-                outputs, self.num_classes, self.confthre,
-                self.nmsthre, class_agnostic=True
+            outputs = self.model_runner(img)
+            if self.device == "gpu":
+                torch.cuda.synchronize()
+            model_time = time.time() - t0
+
+            t1 = time.time()
+            outputs = self._postprocess_outputs(outputs)
+            if self.device == "gpu":
+                torch.cuda.synchronize()
+            post_time = time.time() - t1
+            logger.info(
+                "Infer time: {:.4f}s (model {:.4f}s, post {:.4f}s)".format(
+                    model_time + post_time, model_time, post_time
+                )
             )
-            logger.info("Infer time: {:.4f}s".format(time.time() - t0))
         return outputs, img_info
 
     def visual(self, output, img_info, cls_conf=0.35):
@@ -173,8 +334,6 @@ class Predictor(object):
         output = output.cpu()
 
         bboxes = output[:, 0:4]
-
-        # preprocessing: resize
         bboxes /= ratio
 
         cls = output[:, 6]
@@ -208,8 +367,8 @@ def image_demo(predictor, vis_folder, path, current_time, save_result):
 
 def imageflow_demo(predictor, vis_folder, current_time, args):
     cap = cv2.VideoCapture(args.path if args.demo == "video" else args.camid)
-    width = cap.get(cv2.CAP_PROP_FRAME_WIDTH)  # float
-    height = cap.get(cv2.CAP_PROP_FRAME_HEIGHT)  # float
+    width = cap.get(cv2.CAP_PROP_FRAME_WIDTH)
+    height = cap.get(cv2.CAP_PROP_FRAME_HEIGHT)
     fps = cap.get(cv2.CAP_PROP_FPS)
     if args.save_result:
         save_folder = os.path.join(
@@ -269,9 +428,12 @@ def main(exp, args):
     logger.info("Model Summary: {}".format(get_model_info(model, exp.test_size)))
 
     if args.device == "gpu":
+        cudnn.benchmark = True
         model.cuda()
+        if args.channels_last:
+            model = model.to(memory_format=torch.channels_last)
         if args.fp16:
-            model.half()  # to FP16
+            model.half()
     model.eval()
 
     if not args.trt:
@@ -281,7 +443,6 @@ def main(exp, args):
             ckpt_file = args.ckpt
         logger.info("loading checkpoint")
         ckpt = torch.load(ckpt_file, map_location="cpu")
-        # load the model state dict
         model.load_state_dict(ckpt["model"])
         logger.info("loaded checkpoint done.")
 
@@ -302,9 +463,26 @@ def main(exp, args):
         trt_file = None
         decoder = None
 
+    if args.cuda_graph and args.device != "gpu":
+        raise ValueError("--cuda-graph requires --device gpu")
+    if args.compile_model and args.device != "gpu":
+        raise ValueError("--compile requires --device gpu")
+
     predictor = Predictor(
-        model, exp, COCO_CLASSES, trt_file, decoder,
-        args.device, args.fp16, args.legacy,
+        model,
+        exp,
+        COCO_CLASSES,
+        trt_file,
+        decoder,
+        args.device,
+        args.fp16,
+        args.legacy,
+        warmup=args.warmup,
+        compile_model=args.compile_model,
+        compile_mode=args.compile_mode,
+        channels_last=args.channels_last,
+        cuda_graph=args.cuda_graph,
+        end2end=args.end2end,
     )
     current_time = time.localtime()
     if args.demo == "image":

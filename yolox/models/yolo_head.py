@@ -127,6 +127,9 @@ class YOLOXHead(nn.Module):
         self.iou_loss = IOUloss(reduction="none")
         self.strides = strides
         self.grids = [torch.zeros(1)] * len(in_channels)
+        self.decode_grids = None
+        self.decode_strides = None
+        self.decode_hw = None
 
     def initialize_biases(self, prior_prob):
         for conv in self.cls_preds:
@@ -233,17 +236,28 @@ class YOLOXHead(nn.Module):
         return output, grid
 
     def decode_outputs(self, outputs, dtype):
-        grids = []
-        strides = []
-        for (hsize, wsize), stride in zip(self.hw, self.strides):
-            yv, xv = meshgrid([torch.arange(hsize), torch.arange(wsize)])
-            grid = torch.stack((xv, yv), 2).view(1, -1, 2)
-            grids.append(grid)
-            shape = grid.shape[:2]
-            strides.append(torch.full((*shape, 1), stride))
+        cache_miss = (
+            self.decode_grids is None
+            or self.decode_strides is None
+            or self.decode_hw != tuple(self.hw)
+            or self.decode_grids.device != outputs.device
+        )
+        if cache_miss:
+            grids = []
+            strides = []
+            for (hsize, wsize), stride in zip(self.hw, self.strides):
+                yv, xv = meshgrid([torch.arange(hsize), torch.arange(wsize)])
+                grid = torch.stack((xv, yv), 2).view(1, -1, 2)
+                grids.append(grid)
+                shape = grid.shape[:2]
+                strides.append(torch.full((*shape, 1), stride))
 
-        grids = torch.cat(grids, dim=1).type(dtype)
-        strides = torch.cat(strides, dim=1).type(dtype)
+            self.decode_grids = torch.cat(grids, dim=1).to(device=outputs.device)
+            self.decode_strides = torch.cat(strides, dim=1).to(device=outputs.device)
+            self.decode_hw = tuple(self.hw)
+
+        grids = self.decode_grids.type(dtype)
+        strides = self.decode_strides.type(dtype)
 
         outputs = torch.cat([
             (outputs[..., 0:2] + grids) * strides,

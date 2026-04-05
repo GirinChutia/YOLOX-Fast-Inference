@@ -1,0 +1,127 @@
+[build-system]
+requires = ["setuptools>=45", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "yolox"
+version = "0.3.0"
+description = "YOLOX: Exceeding YOLO series in 2021"
+readme = "README.md"
+requires-python = ">=3.8"
+license = {text = "Apache License 2.0"}
+authors = [
+    {name = "Megvii BaseDetection Team"},
+]
+keywords = [
+    "object detection",
+    "yolo",
+    "deep learning",
+    "computer vision",
+]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.8",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Operating System :: OS Independent",
+    "License :: OSI Approved :: Apache Software License",
+]
+
+dependencies = [
+    "numpy",
+    "torch>=1.7",
+    "torchvision",
+    "opencv-python",
+    "loguru",
+    "tqdm",
+    "thop",
+    "ninja",
+    "tabulate",
+    "psutil",
+    "tensorboard",
+    "pycocotools>=2.0.2",
+]
+
+[project.optional-dependencies]
+test = [
+    "pytest>=7.0",
+    "pytest-cov",
+]
+dev = [
+    "flake8==3.8.3",
+    "isort==4.3.21",
+    "autoflake",
+    "importlib-metadata<5.0",
+]
+docs = [
+    "docutils==0.16",
+    "sphinx==3.2.0",
+    "recommonmark==0.6.0",
+    "sphinx-rtd-theme",
+    "omegaconf>=2.1.0.dev24",
+    "hydra-core>=1.1.0.dev5",
+    "sphinx-markdown-tables==0.0.15",
+]
+export = [
+    "onnx>=1.13.0",
+    "onnx-simplifier==0.4.10",
+]
+all = [
+    "pytest>=7.0",
+    "pytest-cov",
+    "flake8==3.8.3",
+    "isort==4.3.21",
+    "autoflake",
+    "importlib-metadata<5.0",
+    "docutils==0.16",
+    "sphinx==3.2.0",
+    "recommonmark==0.6.0",
+    "sphinx-rtd-theme",
+    "omegaconf>=2.1.0.dev24",
+    "hydra-core>=1.1.0.dev5",
+    "sphinx-markdown-tables==0.0.15",
+    "onnx>=1.13.0",
+    "onnx-simplifier==0.4.10",
+]
+
+[project.urls]
+Documentation = "https://yolox.readthedocs.io"
+Repository = "https://github.com/Megvii-BaseDetection/YOLOX"
+Issues = "https://github.com/Megvii-BaseDetection/YOLOX/issues"
+
+[tool.setuptools]
+packages = ["yolox"]
+
+[tool.setuptools.package-dir]
+yolox = "yolox"
+
+[tool.isort]
+line_length = 100
+multi_line_output = 3
+balanced_wrapping = true
+known_standard_library = ["setuptools"]
+known_third_party = ["tqdm", "loguru", "tabulate", "psutil"]
+known_data_processing = ["cv2", "numpy", "scipy", "PIL", "matplotlib"]
+known_datasets = ["pycocotools"]
+known_deeplearning = ["torch", "torchvision", "caffe2", "onnx", "apex", "timm", "thop", "torch2trt", "tensorrt", "openvino", "onnxruntime"]
+known_myself = ["yolox"]
+sections = ["FUTURE", "STDLIB", "THIRDPARTY", "data_processing", "datasets", "deeplearning", "myself", "FIRSTPARTY", "LOCALFOLDER"]
+no_lines_before = ["STDLIB", "THIRDPARTY", "datasets"]
+default_section = "FIRSTPARTY"
+
+[tool.flake8]
+max_line_length = 100
+max_complexity = 18
+extend_exclude = ["__init__.py"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+python_classes = ["Test*"]
+python_functions = ["test_*"]
+addopts = "--cov=yolox --cov-report=term-missing"
+
+[dependency-groups]
+dev = [
+    "jupyter>=1.1.1",
+]
